@@ -10,6 +10,7 @@ import (
 	"log"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"regexp"
 	"strings"
@@ -64,7 +65,7 @@ func (r domainRecord) cacheTTL() time.Duration {
 	case DomainLimited:
 		return 15 * time.Minute
 	case DomainUnknown:
-		return 30 * time.Minute
+		return 5 * time.Minute // transient registry/network failures should recover quickly
 	default:
 		return 0
 	}
@@ -94,11 +95,11 @@ type whoisCall struct {
 }
 
 var (
-	whoisMu     sync.Mutex
-	whoisCache  = make(map[string]domainRecord)
-	whoisFlight = make(map[string]*whoisCall)
-	whoisLast   = make(map[string]time.Time)
-	whoisSlots  = make(chan struct{}, whoisMaxConcur)
+	whoisMu          sync.Mutex
+	whoisCache       = make(map[string]domainRecord)
+	whoisFlight      = make(map[string]*whoisCall)
+	whoisNextAllowed = make(map[string]time.Time)
+	whoisSlots       = make(chan struct{}, whoisMaxConcur)
 
 	rdapMu   sync.RWMutex
 	rdapBase = make(map[string]string)
@@ -150,6 +151,10 @@ func validDomain(d string) bool {
 // ---------- кэш + single-flight ----------
 
 func checkDomain(ctx context.Context, domain string) DomainInfo {
+	domain = strings.ToLower(strings.TrimSuffix(domain, "."))
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	if !validDomain(domain) {
 		return buildDomainInfo(domain, domainRecord{Status: DomainSkipped, Detail: "некорректный или IDN-домен"}, false)
 	}
@@ -172,7 +177,12 @@ func checkDomain(ctx context.Context, domain string) DomainInfo {
 	whoisFlight[domain] = call
 	whoisMu.Unlock()
 
-	rec := probeDomain(ctx, domain)
+	// Single-flight probe is bounded by whoisBudget, not by the first HTTP
+	// request's context. One disconnected client must not cancel work for all
+	// other callers waiting for the same domain.
+	probeCtx, cancel := context.WithTimeout(context.Background(), whoisBudget)
+	rec := probeDomain(probeCtx, domain)
+	cancel()
 	rec.fetchedAt = time.Now()
 	rec.ttl = rec.cacheTTL()
 
@@ -224,24 +234,40 @@ func probeDomain(ctx context.Context, domain string) domainRecord {
 
 	tld := domain[strings.LastIndex(domain, ".")+1:]
 	var rdapErr error
+	var rdapLimited bool
 
 	if base := rdapBaseFor(tld); base != "" {
-		rec, err := probeRDAP(ctx, base, domain)
-		if err == nil {
-			rec.ElapsedMS = time.Since(start).Milliseconds()
-			return rec
+		rdapRec, err := probeRDAP(ctx, base, domain)
+		if err == nil && rdapRec.Status != DomainLimited {
+			rdapRec.ElapsedMS = time.Since(start).Milliseconds()
+			return rdapRec
 		}
-		rdapErr = err
+		if err != nil {
+			rdapErr = err
+		} else {
+			rdapLimited = true
+			rdapErr = errors.New(rdapRec.Detail)
+		}
 	}
 
 	rec, err := probeWHOIS(ctx, domain)
 	rec.ElapsedMS = time.Since(start).Milliseconds()
 	if err != nil {
-		detail := err.Error()
+		detail := "whois: " + err.Error()
 		if rdapErr != nil {
-			detail = "rdap: " + rdapErr.Error() + "; whois: " + detail
+			detail = "rdap: " + rdapErr.Error() + "; " + detail
 		}
-		return domainRecord{Status: DomainUnknown, Source: "whois", ElapsedMS: rec.ElapsedMS, Detail: detail}
+		status := DomainUnknown
+		if rdapLimited {
+			status = DomainLimited
+		}
+		return domainRecord{Status: status, Source: "whois", ElapsedMS: rec.ElapsedMS, Detail: detail}
+	}
+	if rec.Status == DomainUnknown && rdapErr != nil {
+		rec.Detail = "rdap: " + rdapErr.Error() + "; whois: " + rec.Detail
+		if rdapLimited {
+			rec.Status = DomainLimited
+		}
 	}
 	return rec
 }
@@ -295,9 +321,13 @@ func probeRDAP(ctx context.Context, base, domain string) (domainRecord, error) {
 		t := parseWhoisDate(ev.EventDate)
 		switch strings.ToLower(ev.EventAction) {
 		case "registration":
-			rec.Created = t
+			if !t.IsZero() && (rec.Created.IsZero() || t.Before(rec.Created)) {
+				rec.Created = t
+			}
 		case "expiration":
-			rec.Expires = t
+			if !t.IsZero() && (rec.Expires.IsZero() || t.After(rec.Expires)) {
+				rec.Expires = t
+			}
 		}
 	}
 	for _, ent := range doc.Entities {
@@ -347,11 +377,19 @@ func rdapCount() int {
 }
 
 func initRDAPBootstrap() {
-	if info, err := os.Stat(rdapCacheFile); err == nil && time.Since(info.ModTime()) < 7*24*time.Hour {
-		if data, err := os.ReadFile(rdapCacheFile); err == nil && loadRDAPBootstrap(data) == nil {
-			log.Printf("RDAP bootstrap: %d TLD из локального кэша", rdapCount())
-			return
+	cacheFresh := false
+	if info, err := os.Stat(rdapCacheFile); err == nil {
+		if data, readErr := os.ReadFile(rdapCacheFile); readErr == nil {
+			if loadErr := loadRDAPBootstrap(data); loadErr == nil {
+				cacheFresh = time.Since(info.ModTime()) < 7*24*time.Hour
+				log.Printf("RDAP bootstrap: %d TLD из локального кэша (fresh=%t)", rdapCount(), cacheFresh)
+			} else {
+				log.Printf("RDAP bootstrap: локальный кэш повреждён: %v", loadErr)
+			}
 		}
+	}
+	if cacheFresh {
+		return
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
@@ -398,11 +436,17 @@ func loadRDAPBootstrap(data []byte) error {
 			continue
 		}
 		var base string
-		for _, u := range svc[1] {
-			if strings.HasPrefix(u, "https://") { // только HTTPS
-				base = u
-				break
+		for _, rawURL := range svc[1] {
+			u, err := url.Parse(rawURL)
+			if err != nil || u.Scheme != "https" || u.Hostname() == "" ||
+				u.User != nil || u.RawQuery != "" || u.Fragment != "" {
+				continue
 			}
+			if p := u.Port(); p != "" && p != "443" {
+				continue
+			}
+			base = strings.TrimRight(u.String(), "/")
+			break
 		}
 		if base == "" {
 			continue
@@ -410,6 +454,9 @@ func loadRDAPBootstrap(data []byte) error {
 		for _, tld := range svc[0] {
 			m[strings.ToLower(strings.TrimPrefix(tld, "."))] = base
 		}
+	}
+	if len(m) == 0 {
+		return errors.New("bootstrap не содержит допустимых HTTPS RDAP-сервисов")
 	}
 	rdapMu.Lock()
 	rdapBase = m
@@ -465,15 +512,17 @@ func probeWHOIS(ctx context.Context, domain string) (domainRecord, error) {
 }
 
 func throttleWhois(ctx context.Context, server string) error {
+	now := time.Now()
 	whoisMu.Lock()
-	wait := whoisMinGap - time.Since(whoisLast[server])
-	if wait < 0 {
-		wait = 0
+	nextAllowed := whoisNextAllowed[server]
+	if nextAllowed.Before(now) {
+		nextAllowed = now
 	}
-	whoisLast[server] = time.Now().Add(wait) // резервируем слот
+	wait := time.Until(nextAllowed)
+	whoisNextAllowed[server] = nextAllowed.Add(whoisMinGap) // резервируем следующий интервал
 	whoisMu.Unlock()
 
-	if wait == 0 {
+	if wait <= 0 {
 		return nil
 	}
 	t := time.NewTimer(wait)
@@ -547,7 +596,7 @@ var (
 	}
 	notFoundMarkers = []string{
 		"no match for", "no entries found", "no data found", "no object found",
-		"domain not found", "not found", "status: free", "status: available",
+		"domain not found", "status: free", "status: available",
 	}
 
 	whoisDateLayouts = []string{
@@ -613,14 +662,6 @@ func referralServer(text string) string {
 func parseWhoisText(text, source string) domainRecord {
 	rec := domainRecord{Source: source}
 	low := strings.ToLower(text)
-	for _, m := range limitMarkers {
-		if strings.Contains(low, m) {
-			rec.Status = DomainLimited
-			rec.Detail = "реестр ограничил частоту запросов"
-			return rec
-		}
-	}
-
 	for _, line := range strings.Split(text, "\n") {
 		line = strings.TrimSpace(line)
 		if line == "" || strings.HasPrefix(line, "%") || strings.HasPrefix(line, "#") || strings.HasPrefix(line, ">") {
@@ -661,6 +702,13 @@ func parseWhoisText(text, source string) domainRecord {
 		rec.Status = DomainOK
 		return rec
 	}
+	for _, m := range limitMarkers {
+		if strings.Contains(low, m) {
+			rec.Status = DomainLimited
+			rec.Detail = "реестр ограничил частоту запросов"
+			return rec
+		}
+	}
 	for _, m := range notFoundMarkers {
 		if strings.Contains(low, m) {
 			rec.Status = DomainNotFound
@@ -669,7 +717,7 @@ func parseWhoisText(text, source string) domainRecord {
 	}
 	rec.Status = DomainUnknown
 	if len(text) > 300 {
-		rec.Detail = strings.TrimSpace(text[:300])
+		rec.Detail = strings.TrimSpace(strings.ToValidUTF8(text[:300], "�"))
 	} else {
 		rec.Detail = strings.TrimSpace(text)
 	}
@@ -693,6 +741,9 @@ func buildDomainInfo(domain string, rec domainRecord, cached bool) DomainInfo {
 		date := rec.Created.Format("02.01.2006")
 
 		switch {
+		case age < 0:
+			info.AgeDays = 0
+			info.Notes = append(info.Notes, "Реестр вернул дату регистрации из будущего — возраст домена не использован для оценки.")
 		case age < 3*24*time.Hour:
 			info.Score = 35
 			info.Reasons = append(info.Reasons, fmt.Sprintf(

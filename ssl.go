@@ -164,6 +164,9 @@ func checkSSL(ctx context.Context, host string) SSLReport {
 		sslMetricsSamples.Add(1)
 	}()
 
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	host, err := normalizeHost(host)
 	if err != nil || host == "" || net.ParseIP(host) != nil {
 		sslMetricsSkipped.Add(1)
@@ -206,11 +209,9 @@ func checkSSL(ctx context.Context, host string) SSLReport {
 	sslMu.Unlock()
 	sslMetricsMisses.Add(1)
 
-	report := probeTLS(ctx, host)
-	cancelled := ctx.Err() != nil
-	if cancelled {
-		report = SSLReport{Status: SSLSkipped, Detail: "контекст запроса отменён: " + ctx.Err().Error()}
-	}
+	// A shared probe must not be cancelled just because the first waiting
+	// HTTP request disconnects. probeTLS applies its own strict sslBudget.
+	report := probeTLS(context.Background(), host)
 	report.checkedAt = time.Now()
 	report.ttl = report.cacheTTL()
 
@@ -235,7 +236,7 @@ func checkSSL(ctx context.Context, host string) SSLReport {
 	sslMu.Lock()
 	call.report = report
 	delete(sslFlights, host)
-	if report.ttl > 0 && !cancelled {
+	if report.ttl > 0 {
 		// вставляем/обновляем в LRU
 		if el, ok := sslCache[host]; ok {
 			entry := el.Value.(*lruEntry)
@@ -266,18 +267,20 @@ func checkSSL(ctx context.Context, host string) SSLReport {
 // ---------- probeTLS ----------
 
 func probeTLS(ctx context.Context, host string) (rep SSLReport) {
+	start := time.Now()
+	defer func() { rep.ElapsedMS = time.Since(start).Milliseconds() }()
+
+	// The budget includes queueing for a concurrency slot as well as DNS,
+	// TCP connection and TLS handshake.
+	ctx, cancel := context.WithTimeout(ctx, sslBudget)
+	defer cancel()
+
 	select {
 	case sslSlots <- struct{}{}:
 		defer func() { <-sslSlots }()
 	case <-ctx.Done():
-		return SSLReport{Status: SSLSkipped, Detail: "ожидание свободного слота отменено"}
+		return SSLReport{Status: SSLUnknown, Detail: "не удалось получить слот проверки за отведённое время"}
 	}
-
-	ctx, cancel := context.WithTimeout(ctx, sslBudget)
-	defer cancel()
-
-	start := time.Now()
-	defer func() { rep.ElapsedMS = time.Since(start).Milliseconds() }()
 
 	conn, err := dialPublicTCP(ctx, host, "443")
 	if err != nil {
@@ -309,6 +312,9 @@ func probeTLS(ctx context.Context, host string) (rep SSLReport) {
 	rep.NotBefore = leaf.NotBefore.UTC().Format(time.RFC3339)
 	rep.NotAfter = leaf.NotAfter.UTC().Format(time.RFC3339)
 	rep.CertAgeDays = int(time.Since(leaf.NotBefore).Hours() / 24)
+	if rep.CertAgeDays < 0 {
+		rep.CertAgeDays = 0
+	}
 
 	inter := x509.NewCertPool()
 	for _, c := range certs[1:] {
@@ -465,6 +471,12 @@ func isPublicAddr(ip net.IP) bool {
 // Использует Happy Eyeballs: IPv6 стартует сразу, IPv4 — с задержкой,
 // побеждает первый установивший соединение.
 func dialPublicTCP(ctx context.Context, host, port string) (net.Conn, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	addrs, err := net.DefaultResolver.LookupIPAddr(ctx, host)
 	if err != nil {
 		return nil, err
@@ -472,11 +484,17 @@ func dialPublicTCP(ctx context.Context, host, port string) (net.Conn, error) {
 
 	var ipv4, ipv6 []net.IPAddr
 	var blocked bool
+	seen := make(map[string]struct{}, len(addrs))
 	for _, a := range addrs {
 		if !isPublicAddr(a.IP) {
 			blocked = true
 			continue
 		}
+		key := a.IP.String()
+		if _, ok := seen[key]; ok {
+			continue
+		}
+		seen[key] = struct{}{}
 		if a.IP.To4() != nil {
 			ipv4 = append(ipv4, a)
 		} else {
@@ -495,52 +513,90 @@ func dialPublicTCP(ctx context.Context, host, port string) (net.Conn, error) {
 		conn net.Conn
 		err  error
 	}
-	resCh := make(chan result, len(ipv4)+len(ipv6))
-
-	d := &net.Dialer{Timeout: sslBudget}
-
-	dialOne := func(addr net.IPAddr) {
-		c, err := d.DialContext(ctx, "tcp", net.JoinHostPort(addr.IP.String(), port))
-		resCh <- result{c, err}
+	total := len(ipv4) + len(ipv6)
+	resCh := make(chan result, total)
+	var dialCtx context.Context
+	var cancel context.CancelFunc
+	if _, hasDeadline := ctx.Deadline(); hasDeadline {
+		dialCtx, cancel = context.WithCancel(ctx)
+	} else {
+		dialCtx, cancel = context.WithTimeout(ctx, sslBudget)
 	}
+	defer cancel()
 
-	// Запускаем IPv6 сразу
-	for _, a := range ipv6 {
-		go dialOne(a)
-	}
-
-	// IPv4 — с задержкой 200ms (RFC 8305)
-	if len(ipv4) > 0 {
+	// Context is the source of truth for the deadline: WHOIS, RDAP and TLS
+	// callers have different budgets, so a fixed SSL timeout here is wrong.
+	d := &net.Dialer{}
+	launch := func(addr net.IPAddr, delay time.Duration) {
 		go func() {
-			select {
-			case <-time.After(200 * time.Millisecond):
-			case <-ctx.Done():
-				return
+			if delay > 0 {
+				timer := time.NewTimer(delay)
+				select {
+				case <-timer.C:
+				case <-dialCtx.Done():
+					if !timer.Stop() {
+						select {
+						case <-timer.C:
+						default:
+						}
+					}
+					resCh <- result{err: dialCtx.Err()}
+					return
+				}
 			}
-			for _, a := range ipv4 {
-				go dialOne(a)
-			}
+			conn, dialErr := d.DialContext(
+				dialCtx, "tcp", net.JoinHostPort(addr.IP.String(), port),
+			)
+			resCh <- result{conn: conn, err: dialErr}
 		}()
 	}
 
-	// Ждём первый успешный результат или исчерпания попыток
-	pending := len(ipv4) + len(ipv6)
+	// Start IPv6 first; IPv4 begins after 200 ms. Additional addresses are
+	// staggered so a slow first address cannot indefinitely block fallback.
+	for i, addr := range ipv6 {
+		launch(addr, time.Duration(i)*200*time.Millisecond)
+	}
+	for i, addr := range ipv4 {
+		launch(addr, time.Duration(i+1)*200*time.Millisecond)
+	}
+
+	var winner net.Conn
 	var lastErr error
-	for pending > 0 {
+	var callerCancelled bool
+	ctxDone := ctx.Done()
+
+	// Consume every worker result. Any successful connection arriving after
+	// the winner is closed, preventing leaked sockets from losing race attempts.
+	for received := 0; received < total; received++ {
 		select {
 		case r := <-resCh:
-			pending--
-			if r.err == nil && r.conn != nil {
-				return r.conn, nil
+			if r.conn != nil {
+				if winner == nil && !callerCancelled && ctx.Err() == nil {
+					winner = r.conn
+					cancel()
+				} else {
+					_ = r.conn.Close()
+				}
 			}
 			if r.err != nil {
 				lastErr = r.err
 			}
-		case <-ctx.Done():
-			return nil, ctx.Err()
+		case <-ctxDone:
+			callerCancelled = true
+			ctxDone = nil // handle cancellation once, then drain all workers
+			cancel()
 		}
 	}
 
+	if callerCancelled || ctx.Err() != nil {
+		if winner != nil {
+			_ = winner.Close()
+		}
+		return nil, ctx.Err()
+	}
+	if winner != nil {
+		return winner, nil
+	}
 	if lastErr != nil {
 		return nil, lastErr
 	}
