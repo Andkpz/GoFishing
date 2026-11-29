@@ -7,7 +7,6 @@ import (
 	"encoding/csv"
 	"encoding/json"
 	"fmt"
-	"golang.org/x/net/html"
 	"html/template"
 	"io"
 	"log"
@@ -24,6 +23,8 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"golang.org/x/net/html"
 
 	"golang.org/x/net/idna"
 	"golang.org/x/net/publicsuffix"
@@ -1230,8 +1231,13 @@ func main() {
 		_, _ = w.Write([]byte("ok"))
 	})
 
+	port := os.Getenv("PORT")
+	if port == "" {
+		port = "8080"
+	}
+
 	srv := &http.Server{
-		Addr:              ":8080",
+		Addr:              ":" + port,
 		Handler:           mux,
 		ReadHeaderTimeout: 5 * time.Second,
 		ReadTimeout:       10 * time.Second,
@@ -1240,6 +1246,6 @@ func main() {
 		MaxHeaderBytes:    1 << 20,
 	}
 
-	log.Println("Сервер запущен на http://localhost:8080")
+	log.Printf("Сервер запущен на порту %s", port)
 	log.Fatal(srv.ListenAndServe())
 }
